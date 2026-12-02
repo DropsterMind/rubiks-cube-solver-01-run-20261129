@@ -18,8 +18,8 @@ A from-scratch implementation of **Kociemba's two-phase algorithm**, tuned for s
 
 - **Coordinates** — cubie representation with corner/edge permutation and orientation: twist (2,187), flip (2,048), FR→BR (11,880), URF→DLF (20,160), UR→DF (20,160).
 - **Tables** — move tables built at startup by set–apply–get; combined pruning tables (slice×twist, slice×flip, slice×URF→DLF×parity, slice×UR→DF×parity, plus flip×twist 2,048×2,187) built by breadth-first search at startup.
-- **Two deterministic probes** — the search runs twice with different move orderings (the base order and a rotated F-first order) and keeps the shorter solution per cube.
-- **Search budget** — a fixed global node budget (200,000,000 nodes per probe, shared across the ten cubes), never wall clock and never randomness. Phase 1 searches to depth 13 for the orientation/slice subgroup; phase 2 finishes inside the subgroup with an exact shortest completion.
+- **Three orientations** — the same two-phase search runs in three whole-cube orientations (the unrotated cube and two rotations that put the F/B face pair on the U/D axis), one deterministic probe each, and keeps the shorter solution per cube. A rotated cube is a genuinely different two-phase problem: the subgroup is defined relative to the U/D axis, so each orientation reaches different phase-1 states first.
+- **Search budget** — a fixed global node budget (200,000,000 nodes per pass, 600,000,000 total, shared across the ten cubes), never wall clock and never randomness. Phase 1 searches to depth 13 for the orientation/slice subgroup; phase 2 finishes inside the subgroup with an exact shortest completion.
 - **Determinism** — fixed move ordering throughout, so two executions write byte-identical output.
 
 ## Results
@@ -29,19 +29,19 @@ Practice set from the official kit (10 cubes, drand round 34353514), scored with
 | cube | scramble | par | solution |
 |------|----------|-----|----------|
 | i001 | 16 | 14 | 16 |
-| i002 | 17 | 15 | 20 |
-| i003 | 16 | 14 | 19 |
-| i004 | 16 | 14 | 20 |
-| i005 | 18 | 16 | 19 |
+| i002 | 17 | 15 | 19 |
+| i003 | 16 | 14 | 16 |
+| i004 | 16 | 14 | 15 |
+| i005 | 18 | 16 | 17 |
 | i006 | 16 | 14 | 20 |
 | i007 | 16 | 14 | 20 |
 | i008 | 17 | 15 | 19 |
 | i009 | 18 | 16 | 19 |
-| i010 | 17 | 15 | 20 |
+| i010 | 17 | 15 | 19 |
 
-**Practice score: 675,609** — above the house two-phase 1.0.0 baseline of 564,967 (+110,642), and above the v1 entry's 658,015 (+17,594).
+**Practice score: 747,770** — above the house two-phase 1.0.0 baseline of 564,967 (+182,803), above the v2 entry's 675,609 (+72,161) and the v1 entry's 658,015 (+89,755).
 
-All ten solutions verified valid with the kit's checker. Total runtime ~28 s on this machine (limit 60 s). Two consecutive runs produce byte-identical outputs.
+All ten solutions verified valid with the kit's checker. Total runtime ~38 s on this machine (limit 60 s). Two consecutive runs produce byte-identical outputs.
 
 ## Repository
 

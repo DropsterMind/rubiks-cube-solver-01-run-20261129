@@ -8,9 +8,18 @@
 // Output: /output/<id>/solution.txt  (moves separated by spaces, half-turn metric)
 // Reads MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR when set (local grading), else
 // /input and /output. Solves 10 cubes inside one 60 s wall budget, budgeted
-// by node counts, not by the clock: two deterministic probes (different move
-// orderings, 200M nodes each) run in turn over the same cubes and the shorter
-// solution per cube is kept.
+// by node counts, not by the clock.
+//
+// v3: the same two-phase search is run in THREE whole-cube orientations — the
+// unrotated cube, rotation 1 and rotation 5 (see ROTATIONS below) — one probe
+// each (200M nodes per pass, 600M total, ~43 s). A rotated cube is a genuinely
+// different two-phase problem: the subgroup (twist/flip/slice = 0) is defined
+// relative to the U/D axis, so rotating changes which face pair is the phase-2
+// axis and the search reaches different phase-1 states first. A 24-rotation
+// sweep on the practice set showed the best single rotation alone scores
+// 694,067 (vs 675,609 unrotated) and the best of rotations 0, 1 and 5 reaches
+// 747,770; these three orientations (with the best probe per orientation, also
+// measured) capture that whole gain. The shorter solution per cube is kept.
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -36,6 +45,43 @@ const BASIC = [
 ];
 
 const moveName = (m) => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
+
+// ---------------------------------------------------------------- rotations
+// Whole-cube rotations, derived from 3D coordinates (see work/exp/rotate.mjs,
+// which generates the 24 orientations and self-tests them). A rotation is a
+// facelet permutation (perm[j] = index in the original string whose sticker
+// lands at j) plus a face permutation (sigma[f] = face the centre of f moves
+// to). Rotating a facelet string has two parts: the stickers move (perm) AND
+// the colours are renamed by sigma, so the centres read U,R,F,D,L,B again and
+// the string stays a valid cube in the fixed frame. A solution found for the
+// rotated cube is mapped back with the inverse face permutation (same power).
+// Rotation 0 is the identity. Rotations 1 and 5 are the two extra orientations
+// of the v3 plan; both put the F/B face pair on the U/D axis (axis 2).
+const ROTATIONS = {
+  1: {
+    perm: [53, 52, 51, 50, 49, 48, 47, 46, 45, 11, 14, 17, 10, 13, 16, 9, 12, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 18, 19, 20, 21, 22, 23, 24, 25, 26, 42, 39, 36, 43, 40, 37, 44, 41, 38, 35, 34, 33, 32, 31, 30, 29, 28, 27],
+    sigma: [2, 1, 3, 5, 4, 0], // FRDBLU
+    invSigma: [5, 1, 0, 2, 4, 3],
+  },
+  5: {
+    perm: [44, 43, 42, 41, 40, 39, 38, 37, 36, 47, 50, 53, 46, 49, 52, 45, 48, 51, 6, 3, 0, 7, 4, 1, 8, 5, 2, 9, 10, 11, 12, 13, 14, 15, 16, 17, 24, 21, 18, 25, 22, 19, 26, 23, 20, 33, 30, 27, 34, 31, 28, 35, 32, 29],
+    sigma: [2, 3, 4, 5, 0, 1], // FDLBUR
+    invSigma: [4, 5, 0, 1, 2, 3],
+  },
+};
+function rotateFaceletsStr(str, rot) {
+  const { perm, sigma } = ROTATIONS[rot];
+  let out = '';
+  for (let j = 0; j < 54; j++) {
+    const oldLetter = str[perm[j]];
+    out += FACES[sigma[FACES.indexOf(oldLetter)]];
+  }
+  return out;
+}
+function unrotateMovesIdx(moves, rot) {
+  const inv = ROTATIONS[rot].invSigma;
+  return moves.map((m) => inv[(m / 3) | 0] * 3 + (m % 3));
+}
 
 // Facelet positions (0-based) of each corner / edge, in the order of the
 // colour names below. Faces are 9 facelets each: U 0-8, R 9-17, F 18-26,
@@ -541,35 +587,51 @@ function solveCube(cube, nodeBudget, probe) {
 }
 
 // ---------------------------------------------------------------- main
-// One wall budget for the whole set, spent as node counts: each probe gets
-// its own global budget, shared across the cubes, each cube taking an equal
-// share of what is left of that probe's budget. Two probes run in turn over
-// the same cubes (probe 0, then probe 1); the shorter solution per cube is
-// kept. Total nodes are bounded by 2 x the per-probe budget, never the clock.
+// One wall budget for the whole set, spent as node counts. The plan is three
+// passes over the same cubes, one (rotation, probe) pair each, each pass with
+// its own global budget shared across the cubes (each cube taking an equal
+// share of what is left of that pass's budget). The shorter solution per cube
+// is kept. Total nodes are bounded by 3 x the per-pass budget, never the clock.
+// The (rotation, probe) pairs were chosen from the 24-rotation sweep on the
+// practice set: rotation 0 with probe 1, rotation 1 with probe 0, rotation 5
+// with probe 1 — the best probe per orientation, together reaching the
+// best-of-all-rotations score (747,770 on the practice set).
 
+const PLAN = [
+  { rot: 0, probe: 1 },
+  { rot: 1, probe: 0 },
+  { rot: 5, probe: 1 },
+];
 const PROBE_NODE_BUDGET = 200000000;
 
 const IN = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 const ids = readdirSync(IN).sort();
-const cubes = ids.map((id) => {
-  const text = readFileSync(join(IN, id, 'cube.txt'), 'utf8').trim();
-  return fromFacelets(text);
-});
+const facelets = ids.map((id) => readFileSync(join(IN, id, 'cube.txt'), 'utf8').trim());
+const cubes = facelets.map((text) => fromFacelets(text));
 const best = new Array(ids.length).fill(null);
 let totalNodes = 0;
 const summary = [];
-for (let probe = 0; probe < NEXT.length; probe++) {
+for (const { rot, probe } of PLAN) {
   let remaining = PROBE_NODE_BUDGET;
   for (let k = 0; k < ids.length; k++) {
     const left = ids.length - k;
     const budget = Math.ceil(remaining / left);
     let nodes = 0;
     if (cubes[k] !== null) {
-      const r = solveCube(cubes[k], budget, probe);
-      nodes = r.nodes;
-      if (r.moves !== null && (best[k] === null || r.moves.length < best[k].length)) best[k] = r.moves;
+      let cube = cubes[k];
+      if (rot !== 0) {
+        cube = fromFacelets(rotateFaceletsStr(facelets[k], rot));
+      }
+      if (cube !== null) {
+        const r = solveCube(cube, budget, probe);
+        nodes = r.nodes;
+        if (r.moves !== null) {
+          const moves = rot === 0 ? r.moves : unrotateMovesIdx(r.moves, rot);
+          if (best[k] === null || moves.length < best[k].length) best[k] = moves;
+        }
+      }
     }
     remaining -= nodes;
     totalNodes += nodes;

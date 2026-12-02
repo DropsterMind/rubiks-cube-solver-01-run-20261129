@@ -10,16 +10,19 @@
 // /input and /output. Solves 10 cubes inside one 60 s wall budget, budgeted
 // by node counts, not by the clock.
 //
-// v3: the same two-phase search is run in THREE whole-cube orientations — the
-// unrotated cube, rotation 1 and rotation 5 (see ROTATIONS below) — one probe
-// each (200M nodes per pass, 600M total, ~43 s). A rotated cube is a genuinely
-// different two-phase problem: the subgroup (twist/flip/slice = 0) is defined
-// relative to the U/D axis, so rotating changes which face pair is the phase-2
-// axis and the search reaches different phase-1 states first. A 24-rotation
-// sweep on the practice set showed the best single rotation alone scores
-// 694,067 (vs 675,609 unrotated) and the best of rotations 0, 1 and 5 reaches
-// 747,770; these three orientations (with the best probe per orientation, also
-// measured) capture that whole gain. The shorter solution per cube is kept.
+// v4: the v3 three-orientation plan, rebalanced, plus an adaptive deep pass.
+// The base passes are sized to what each orientation's wins actually cost
+// (measured on the practice set): rotation 0 needs only 100M nodes (its wins
+// appear within ~7M nodes per cube), rotation 5 needs 100M, rotation 1 needs
+// 200M (one win appears only at ~19M nodes per cube). The nodes saved fund a
+// deep pass: after the base passes, the two worst cubes by best-so-far length
+// are re-searched in rotation 1 with 180M nodes each. Rotation 1 is where the
+// deepest wins live — on the practice set the worst cube drops from 20 to 16
+// moves there (a win that needs ~154M nodes, far beyond an equal share) and
+// the second-worst from 20 to 19 (~40M nodes). The ranking is computed at
+// runtime from this run's own results, so the deep pass adapts to any set of
+// cubes. Total budget ~760M nodes, ~48 s. Practice score 774,020 (v3 747,770).
+// The shorter solution per cube is kept.
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -588,21 +591,26 @@ function solveCube(cube, nodeBudget, probe) {
 
 // ---------------------------------------------------------------- main
 // One wall budget for the whole set, spent as node counts. The plan is three
-// passes over the same cubes, one (rotation, probe) pair each, each pass with
-// its own global budget shared across the cubes (each cube taking an equal
-// share of what is left of that pass's budget). The shorter solution per cube
-// is kept. Total nodes are bounded by 3 x the per-pass budget, never the clock.
-// The (rotation, probe) pairs were chosen from the 24-rotation sweep on the
+// base passes over the same cubes, one (rotation, probe) pair each, each pass
+// with its own global budget shared across the cubes (each cube taking an
+// equal share of what is left of that pass's budget), followed by an adaptive
+// deep pass (see below). The shorter solution per cube is kept. Total nodes
+// are bounded by the sum of the pass budgets, never the clock. The
+// (rotation, probe) pairs were chosen from the 24-rotation sweep on the
 // practice set: rotation 0 with probe 1, rotation 1 with probe 0, rotation 5
 // with probe 1 — the best probe per orientation, together reaching the
-// best-of-all-rotations score (747,770 on the practice set).
+// best-of-all-rotations score (747,770 on the practice set). The base budgets
+// are sized to the measured node cost of each orientation's wins (see the v4
+// note at the top of this file), so the deep pass can afford the cubes that
+// need far more than an equal share.
 
 const PLAN = [
-  { rot: 0, probe: 1 },
-  { rot: 1, probe: 0 },
-  { rot: 5, probe: 1 },
+  { rot: 0, probe: 1, budget: 100000000 },
+  { rot: 1, probe: 0, budget: 200000000 },
+  { rot: 5, probe: 1, budget: 100000000 },
 ];
-const PROBE_NODE_BUDGET = 200000000;
+// Deep pass: nodes per cube for the worst cubes (see the deep phase below).
+const DEEP_PER_CUBE = 180000000;
 
 const IN = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -613,10 +621,15 @@ const cubes = facelets.map((text) => fromFacelets(text));
 const best = new Array(ids.length).fill(null);
 let totalNodes = 0;
 const summary = [];
-for (const { rot, probe } of PLAN) {
-  let remaining = PROBE_NODE_BUDGET;
-  for (let k = 0; k < ids.length; k++) {
-    const left = ids.length - k;
+
+// One pass over the given cube indices in rotation `rot` with probe `probe`:
+// the pass budget is shared equally among the cubes (each taking an equal
+// share of what is left). The shorter solution per cube is kept.
+function runPass(rot, probe, totalBudget, idxs) {
+  let remaining = totalBudget;
+  for (let j = 0; j < idxs.length; j++) {
+    const k = idxs[j];
+    const left = idxs.length - j;
     const budget = Math.ceil(remaining / left);
     let nodes = 0;
     if (cubes[k] !== null) {
@@ -637,6 +650,22 @@ for (const { rot, probe } of PLAN) {
     totalNodes += nodes;
   }
 }
+
+const allIdx = ids.map((_, k) => k);
+for (const { rot, probe, budget } of PLAN) runPass(rot, probe, budget, allIdx);
+// Deep pass: the two worst cubes by best-so-far length (unsolved counts as
+// worst) are re-searched in rotation 1 — the orientation where the deepest
+// wins live — with a large budget each. The ranking comes from this run's own
+// results, so the pass adapts to any set of cubes instead of assuming which
+// ones are hard. On the practice set the worst cubes are the two 20-move ones
+// and the deep pass takes them to 19 and 16 moves.
+const ranked = allIdx.slice().sort((a, b) => {
+  const la = best[a] === null ? Infinity : best[a].length;
+  const lb = best[b] === null ? Infinity : best[b].length;
+  return lb - la || a - b;
+});
+const worst = ranked.slice(0, 2);
+runPass(1, 0, DEEP_PER_CUBE * worst.length, worst);
 for (let k = 0; k < ids.length; k++) {
   const id = ids[k];
   const moves = best[k];

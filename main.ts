@@ -8,7 +8,9 @@
 // Output: /output/<id>/solution.txt  (moves separated by spaces, half-turn metric)
 // Reads MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR when set (local grading), else
 // /input and /output. Solves 10 cubes inside one 60 s wall budget, budgeted
-// by node counts, not by the clock.
+// by node counts, not by the clock: two deterministic probes (different move
+// orderings, 200M nodes each) run in turn over the same cubes and the shorter
+// solution per cube is kept.
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -320,18 +322,28 @@ for (const m of MOVES2) IN_MOVES2[m] = 1;
 
 // Moves allowed after a move of face `last` (6 = start): no face twice in a
 // row; opposite faces only in the order U D, R L, F B.
-const NEXT1 = Array.from({ length: 7 }, (_, last) => {
-  const out = [];
-  for (let face = 0; face < 6; face++) {
-    if (last === 6 || (face !== last && !(last >= 3 && face === last - 3))) {
-      for (let p = 0; p < 3; p++) out.push(face * 3 + p);
+// Two deterministic probes explore the search tree in different orders
+// (probe 0 is the v1 order; probe 1 starts the face loop at F). Within a
+// fixed node budget each probe reaches different phase-1 states first, so
+// the best of the two is shorter than either alone. The orderings are fixed
+// constants, never random, so the whole program stays deterministic.
+function buildNext(rotate) {
+  const next1 = Array.from({ length: 7 }, (_, last) => {
+    const out = [];
+    for (let fi = 0; fi < 6; fi++) {
+      const face = (fi + rotate) % 6;
+      if (last === 6 || (face !== last && !(last >= 3 && face === last - 3))) {
+        for (let p = 0; p < 3; p++) out.push(face * 3 + p);
+      }
     }
-  }
-  return Int8Array.from(out);
-});
-const NEXT2 = Array.from({ length: 7 }, (_, last) =>
-  Int8Array.from(MOVES2.filter((m) => last === 6 || (((m / 3) | 0) !== last && !((last >= 3) && ((m / 3) | 0) === last - 3))))
-);
+    return Int8Array.from(out);
+  });
+  const next2 = Array.from({ length: 7 }, (_, last) =>
+    Int8Array.from(MOVES2.filter((m) => last === 6 || (((m / 3) | 0) !== last && !((last >= 3) && ((m / 3) | 0) === last - 3))))
+  );
+  return { next1, next2 };
+}
+const NEXT = [buildNext(0), buildNext(2)];
 
 // Parity after a move: quarter turns flip corner parity, half turns do not.
 const PARITY_MOVE = new Uint8Array(36);
@@ -401,6 +413,14 @@ function initTables() {
     const flip = (i / N_SLICE) | 0;
     return T.flip[flip * 18 + m] * N_SLICE + T.sliceMove[slice * 18 + m];
   });
+  // Third phase-1 bound: exact distance to (flip = 0, twist = 0), ignoring
+  // the slice. It is a valid lower bound on the moves left to reach the
+  // subgroup, and it prunes states the slice tables alone cannot.
+  T.flipTwist = buildPruning(N_FLIP * N_TWIST, ALL, (i, m) => {
+    const flip = (i / N_TWIST) | 0;
+    const twist = i % N_TWIST;
+    return T.flip[flip * 18 + m] * N_TWIST + T.twist[twist * 18 + m];
+  });
   T.sliceURFtoDLFParity = buildPruning(24 * N_URFtoDLF * N_PARITY, MOVES2, (i, m) => {
     const parity = i % 2;
     const perm = ((i / 2) | 0) % 24;
@@ -429,8 +449,9 @@ const MAX_PHASE1 = 13; // phase-1 depth cap for the main search
 const MAX_LEN = 22; // never accept a solution longer than this in phase A
 const TARGET_LEN = 15; // stop improving a cube once a solution this short is found
 
-function solveCube(cube, nodeBudget) {
+function solveCube(cube, nodeBudget, probe) {
   initTables();
+  const { next1, next2 } = NEXT[probe];
   const flip0 = flipCoord.get(cube);
   const twist0 = twistCoord.get(cube);
   const slice0 = (COORD_FRtoBR.get(cube) / 24) | 0;
@@ -441,7 +462,7 @@ function solveCube(cube, nodeBudget) {
   let spent = 0;
   let stop = false;
 
-  const dist1 = (flip, twist, slice) => Math.max(T.sliceFlip[N_SLICE * flip + slice], T.sliceTwist[N_SLICE * twist + slice]);
+  const dist1 = (flip, twist, slice) => Math.max(T.sliceFlip[N_SLICE * flip + slice], T.sliceTwist[N_SLICE * twist + slice], T.flipTwist[flip * N_TWIST + twist]);
   const dist2 = (urtodf, urftodlf, perm, parity) =>
     Math.max(T.sliceURtoDFParity[(urtodf * 24 + perm) * 2 + parity], T.sliceURFtoDLFParity[(urftodlf * 24 + perm) * 2 + parity]);
 
@@ -452,7 +473,7 @@ function solveCube(cube, nodeBudget) {
     }
     if (togo === 0) return dist2(urtodf, urftodlf, perm, parity) === 0;
     if (dist2(urtodf, urftodlf, perm, parity) > togo) return false;
-    const next = NEXT2[last];
+    const next = next2[last];
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
       path[depth] = m;
@@ -494,7 +515,7 @@ function solveCube(cube, nodeBudget) {
       return;
     }
     if (dist1(flip, twist, slice) > togo) return;
-    const next = NEXT1[last];
+    const next = next1[last];
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
       path[depth] = m;
@@ -520,36 +541,46 @@ function solveCube(cube, nodeBudget) {
 }
 
 // ---------------------------------------------------------------- main
-// One wall budget for the whole set, spent as node counts: the global budget
-// is shared across the cubes, each cube taking an equal share of what is left.
+// One wall budget for the whole set, spent as node counts: each probe gets
+// its own global budget, shared across the cubes, each cube taking an equal
+// share of what is left of that probe's budget. Two probes run in turn over
+// the same cubes (probe 0, then probe 1); the shorter solution per cube is
+// kept. Total nodes are bounded by 2 x the per-probe budget, never the clock.
 
-const GLOBAL_NODE_BUDGET = 200000000;
+const PROBE_NODE_BUDGET = 200000000;
 
 const IN = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 const ids = readdirSync(IN).sort();
-let remaining = GLOBAL_NODE_BUDGET;
+const cubes = ids.map((id) => {
+  const text = readFileSync(join(IN, id, 'cube.txt'), 'utf8').trim();
+  return fromFacelets(text);
+});
+const best = new Array(ids.length).fill(null);
 let totalNodes = 0;
 const summary = [];
+for (let probe = 0; probe < NEXT.length; probe++) {
+  let remaining = PROBE_NODE_BUDGET;
+  for (let k = 0; k < ids.length; k++) {
+    const left = ids.length - k;
+    const budget = Math.ceil(remaining / left);
+    let nodes = 0;
+    if (cubes[k] !== null) {
+      const r = solveCube(cubes[k], budget, probe);
+      nodes = r.nodes;
+      if (r.moves !== null && (best[k] === null || r.moves.length < best[k].length)) best[k] = r.moves;
+    }
+    remaining -= nodes;
+    totalNodes += nodes;
+  }
+}
 for (let k = 0; k < ids.length; k++) {
   const id = ids[k];
-  const left = ids.length - k;
-  const budget = Math.ceil(remaining / left);
-  const text = readFileSync(join(IN, id, 'cube.txt'), 'utf8').trim();
-  const cube = fromFacelets(text);
-  let moves = null;
-  let nodes = 0;
-  if (cube !== null) {
-    const r = solveCube(cube, budget);
-    moves = r.moves;
-    nodes = r.nodes;
-  }
-  remaining -= nodes;
-  totalNodes += nodes;
+  const moves = best[k];
   mkdirSync(join(OUT, id), { recursive: true });
   writeFileSync(join(OUT, id, 'solution.txt'), (moves ?? []).map(moveName).join(' ') + '\n');
-  summary.push(`${id}: ${moves === null ? 'UNSOLVED' : moves.length + ' moves'} (${nodes} nodes)`);
+  summary.push(`${id}: ${moves === null ? 'UNSOLVED' : moves.length + ' moves'}`);
 }
 console.error(`solved ${ids.length} cubes, ${totalNodes} nodes total`);
 for (const line of summary) console.error(line);
